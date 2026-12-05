@@ -209,7 +209,13 @@ fn fail(err: Error) -> Response {
         "err.cloudIo" => (500, StatusCode::INTERNAL_SERVER_ERROR),
         _ => (400, StatusCode::BAD_REQUEST),
     };
-    (status, Json(json!({"res":code}))).into_response()
+    // 顺带回传错误键与细节：res 码只覆盖协议层那几种，内部错误（解析失败、设置不对）
+    // 光靠码只能显示"格式无效"，客户端按这两项给出具体原因
+    (
+        status,
+        Json(json!({"res":code,"key":err.key,"detail":err.detail})),
+    )
+        .into_response()
 }
 
 /// 把请求体整份写到 staging 下的临时文件
