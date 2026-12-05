@@ -28,12 +28,18 @@ pub const CLIENT_PREFIX: &str = "MML/";
 
 /// 删除清单在压缩包中的保留名字。
 pub const DELETE_FILE: &str = "cloud_delete.json";
-/// 单个请求压缩包上限，单位字节。
+/// 单个请求压缩包上限，单位字节；只限制一次读进内存的场景。
 pub const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
-/// 单个快照解压上限，单位字节。
-pub const MAX_UNPACKED: u64 = 1024 * 1024 * 1024;
-/// 单个快照文件数上限。
-pub const MAX_FILES: usize = 100_000;
+/// 单个请求体上限，单位字节；大备份包按文件流式接收，真正的容量闸门是账户配额。
+pub const MAX_UPLOAD: u64 = 16 * 1024 * 1024 * 1024;
+/// 一次读进内存的请求体上限，单位字节；清单、在线信息这类 JSON 请求走这条。
+pub const MAX_JSON: u64 = 64 * 1024 * 1024;
+/// 单个请求解开后的上限，单位字节；防压缩炸弹，与总量分开算。
+pub const MAX_PACKAGE: u64 = 1024 * 1024 * 1024;
+/// 一份存档或配置的合计上限，单位字节；大存档由客户端分多个包传。
+pub const MAX_UNPACKED: u64 = 16 * 1024 * 1024 * 1024;
+/// 一份存档或配置的文件数上限。
+pub const MAX_FILES: usize = 500_000;
 
 /// 网盘容量
 #[derive(Clone, Copy, Debug)]

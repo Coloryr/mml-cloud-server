@@ -2,20 +2,21 @@
 
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, State},
+    body::Body,
+    extract::{Path, State},
     http::{HeaderMap, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
 };
-use crate::cloud::{Error, MAX_ARCHIVE, Result};
+use crate::cloud::{Error, Result};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
     fs,
-    path::PathBuf,
+    path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -124,18 +125,30 @@ async fn dispatch(
     State(state): State<Arc<Service>>,
     Path(action): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let config = state
         .config
         .read()
         .map(|config| config.clone())
         .unwrap_or_else(|poison| poison.into_inner().clone());
+    // 请求体先整份落到 staging：几 GB 的备份包不能进内存
+    let upload = match receive(&config.data_dir, body).await {
+        Ok(value) => value,
+        Err(error) => return fail(error),
+    };
+    let body = match &upload {
+        Some(path) => store::Body::File(path.clone()),
+        None => store::Body::Empty,
+    };
     let result = tokio::task::spawn_blocking(move || {
         let mut store = state.store.lock().map_err(|_| Error::new("err.cloudIo"))?;
         store.handle(&config, &action, &headers, &body)
     })
     .await;
+    if let Some(path) = upload {
+        let _ = fs::remove_file(path);
+    }
     match result {
         Ok(Ok(store::Reply::Json(value))) => {
             let status = if value["res"] == 100 {
@@ -155,23 +168,96 @@ async fn dispatch(
             bytes,
         )
             .into_response(),
-        Ok(Err(err)) => {
-            // 客户端按 res 码显示错误文案，状态码只用于区分客户端/服务端故障；
-            // 106-108 是 M²L 扩展码，客户端 Error::protocol 与此处配对
-            let (code, status) = match err.key {
-                "err.cloudNotEnabled" => (101, StatusCode::BAD_REQUEST),
-                "err.cloudMissing" => (102, StatusCode::BAD_REQUEST),
-                "err.cloudQuota" | "err.cloudLimit" => (104, StatusCode::BAD_REQUEST),
-                "err.cloudConflict" => (105, StatusCode::BAD_REQUEST),
-                "err.cloudPath" => (106, StatusCode::BAD_REQUEST),
-                "err.cloudArchive" => (107, StatusCode::BAD_REQUEST),
-                "err.cloudBusy" => (108, StatusCode::SERVICE_UNAVAILABLE),
-                "err.cloudIo" => (500, StatusCode::INTERNAL_SERVER_ERROR),
-                _ => (400, StatusCode::BAD_REQUEST),
-            };
-            (status, Json(json!({"res":code}))).into_response()
-        }
+        Ok(Ok(store::Reply::File(path))) => match tokio::fs::File::open(&path).await {
+            Ok(file) => {
+                let len = file.metadata().await.map(|meta| meta.len()).unwrap_or(0);
+                (
+                    [
+                        (
+                            axum::http::header::CONTENT_TYPE,
+                            "application/octet-stream".to_string(),
+                        ),
+                        (
+                            axum::http::header::CONTENT_LENGTH,
+                            len.to_string(),
+                        ),
+                    ],
+                    Body::from_stream(tokio_util::io::ReaderStream::new(file)),
+                )
+                    .into_response()
+            }
+            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"res":500}))).into_response(),
+        },
+        Ok(Err(err)) => fail(err),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"res":500}))).into_response(),
+    }
+}
+
+/// 把错误翻成客户端按 res 码识别的响应
+///
+/// 客户端按 res 码显示错误文案，状态码只用于区分客户端/服务端故障；
+/// 106-108 是 M²L 扩展码，客户端 Error::protocol 与此处配对。
+fn fail(err: Error) -> Response {
+    let (code, status) = match err.key {
+        "err.cloudNotEnabled" => (101, StatusCode::BAD_REQUEST),
+        "err.cloudMissing" => (102, StatusCode::BAD_REQUEST),
+        "err.cloudQuota" | "err.cloudLimit" => (104, StatusCode::BAD_REQUEST),
+        "err.cloudConflict" => (105, StatusCode::BAD_REQUEST),
+        "err.cloudPath" => (106, StatusCode::BAD_REQUEST),
+        "err.cloudArchive" => (107, StatusCode::BAD_REQUEST),
+        "err.cloudBusy" => (108, StatusCode::SERVICE_UNAVAILABLE),
+        "err.cloudIo" => (500, StatusCode::INTERNAL_SERVER_ERROR),
+        _ => (400, StatusCode::BAD_REQUEST),
+    };
+    (status, Json(json!({"res":code}))).into_response()
+}
+
+/// 把请求体整份写到 staging 下的临时文件
+///
+/// 空请求体返回 None；超限直接拒绝，不落盘。
+async fn receive(root: &FsPath, body: Body) -> Result<Option<PathBuf>> {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = body.into_data_stream();
+    let mut file: Option<(PathBuf, tokio::fs::File)> = None;
+    let mut total = 0u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| Error::new("err.cloudIo"))?;
+        if chunk.is_empty() {
+            continue;
+        }
+        total = total.saturating_add(chunk.len() as u64);
+        if total > crate::cloud::MAX_UPLOAD {
+            if let Some((path, _)) = file.take() {
+                let _ = fs::remove_file(path);
+            }
+            return Err(Error::new("err.cloudLimit"));
+        }
+        if file.is_none() {
+            let dir = root.join("staging");
+            fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("upload-{}.part", uuid::Uuid::new_v4()));
+            let handle = tokio::fs::File::create(&path)
+                .await
+                .map_err(|_| Error::new("err.cloudIo"))?;
+            file = Some((path, handle));
+        }
+        let Some((_, handle)) = file.as_mut() else {
+            return Err(Error::new("err.cloudIo"));
+        };
+        handle
+            .write_all(&chunk)
+            .await
+            .map_err(|_| Error::new("err.cloudIo"))?;
+    }
+    match file {
+        Some((path, mut handle)) => {
+            handle
+                .flush()
+                .await
+                .map_err(|_| Error::new("err.cloudIo"))?;
+            Ok(Some(path))
+        }
+        None => Ok(None),
     }
 }
 
@@ -206,7 +292,6 @@ impl Server {
         });
         let router = Router::new()
             .route("/{action}", post(dispatch))
-            .layer(DefaultBodyLimit::max(MAX_ARCHIVE))
             .layer(middleware::from_fn_with_state(state.clone(), authenticate))
             .with_state(state);
         Ok(Self {

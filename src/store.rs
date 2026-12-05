@@ -23,6 +23,72 @@ pub(super) enum Reply {
     Zip(Vec<u8>),
     /// 原样返回的字节；模组 / 资源包单文件用。
     Bytes(Vec<u8>),
+    /// 直接流式回传的磁盘文件；备份包与单个文件走这条，不进内存。
+    File(PathBuf),
+}
+
+/// 请求体：HTTP 层先整份落到临时文件，大请求不经过内存。
+pub(super) enum Body {
+    /// 没有请求体。
+    Empty,
+    /// 已经落盘的请求体，按路径读写。
+    File(PathBuf),
+}
+
+impl Body {
+    /// 请求体是不是空的。
+    fn is_empty(&self) -> bool {
+        match self {
+            Body::Empty => true,
+            Body::File(path) => path.metadata().map(|meta| meta.len()).unwrap_or(0) == 0,
+        }
+    }
+
+    /// 请求体字节数。
+    fn len(&self) -> Result<u64> {
+        match self {
+            Body::Empty => Ok(0),
+            Body::File(path) => Ok(path.metadata()?.len()),
+        }
+    }
+
+    /// 读完整个请求体；只给清单这类小请求用，超过上限直接拒绝。
+    fn read(&self) -> Result<Vec<u8>> {
+        match self {
+            Body::Empty => Ok(Vec::new()),
+            Body::File(path) => {
+                if path.metadata()?.len() > crate::cloud::MAX_JSON {
+                    return Err(Error::new("err.cloudLimit"));
+                }
+                Ok(fs::read(path)?)
+            }
+        }
+    }
+
+    /// 把请求体写到目标文件，大请求直接复制，不进内存。
+    fn copy_to(&self, target: &Path) -> Result<()> {
+        match self {
+            Body::Empty => {
+                fs::write(target, [])?;
+                Ok(())
+            }
+            Body::File(path) => {
+                fs::copy(path, target)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// 请求体落盘后的路径；没有请求体时写一个空文件。
+    fn path(&self, temp: &Path) -> Result<PathBuf> {
+        match self {
+            Body::File(path) => Ok(path.clone()),
+            Body::Empty => {
+                fs::write(temp, [])?;
+                Ok(temp.to_path_buf())
+            }
+        }
+    }
 }
 
 /// 一个存档的持久化元数据。
@@ -564,7 +630,7 @@ impl Store {
         config: &Config,
         action: &str,
         headers: &HeaderMap,
-        body: &[u8],
+        body: &Body,
     ) -> Result<Reply> {
         let client = header(headers, "clientkey")?;
         let quota = *config
@@ -647,7 +713,7 @@ impl Store {
         }
         // 模组 / 资源包：在线来源只记清单，其余文件存到 files/ 下
         if action == "putfiles" {
-            let list = crate::cloud::files::CloudFiles::from_bytes(body)?;
+            let list = crate::cloud::files::CloudFiles::from_bytes(&body.read()?)?;
             let path = instance.join(MODS_MANIFEST);
             let old = path.metadata().map(|meta| meta.len()).unwrap_or(0);
             let bytes = list.to_bytes()?;
@@ -665,10 +731,11 @@ impl Store {
         if action == "putmodinfo" {
             let path = instance.join(MODINFO_FILE);
             let old = path.metadata().map(|meta| meta.len()).unwrap_or(0);
-            serde_json::from_slice::<serde_json::Value>(body)?;
-            self.check_quota(&account, quota, old, body.len() as u64)?;
+            let data = body.read()?;
+            serde_json::from_slice::<serde_json::Value>(&data)?;
+            self.check_quota(&account, quota, old, data.len() as u64)?;
             let temp = path.with_extension("json.new");
-            fs::write(&temp, body)?;
+            fs::write(&temp, data)?;
             fs::rename(&temp, &path)?;
             return Ok(ok());
         }
@@ -683,12 +750,13 @@ impl Store {
             let relative = archive::relative_path(&text(headers, "path")?)?;
             let target = mod_file(&instance, &relative.to_string_lossy());
             let old = target.metadata().map(|meta| meta.len()).unwrap_or(0);
-            self.check_quota(&account, quota, old, body.len() as u64)?;
+            self.check_quota(&account, quota, old, body.len()?)?;
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
+            // 单文件可能有几个 GB：直接复制落盘，不进内存
             let temp = target.with_extension("cloud-tmp");
-            fs::write(&temp, body)?;
+            body.copy_to(&temp)?;
             fs::rename(&temp, &target)?;
             return Ok(ok());
         }
@@ -698,7 +766,8 @@ impl Store {
             if !target.is_file() {
                 return Err(Error::new("err.cloudMissing"));
             }
-            return Ok(Reply::Bytes(fs::read(target)?));
+            // 单个文件可能有几个 GB，按文件流式回传
+            return Ok(Reply::File(target));
         }
         if action == "deletefile" {
             let relative = archive::relative_path(&text(headers, "path")?)?;
@@ -726,7 +795,8 @@ impl Store {
                 let _ = fs::remove_dir_all(&staged);
                 fs::create_dir_all(&staged)?;
             }
-            archive::apply(&staged, body, &stage.0.join("apply-backup"))?;
+            let upload = body.path(&stage.0.join("body.zip"))?;
+            archive::apply_file(&staged, &upload, &stage.0.join("apply-backup"))?;
 
             let mut info: SaveInfo = load(&dir.join("save.json"))?;
             if action == "putbase" {
@@ -746,9 +816,9 @@ impl Store {
                         .join("saves")
                         .join(save_uuid.to_string());
                     fs::create_dir_all(&backup)?;
-                    let zip = archive::zip_manifest(&files, &manifest)?;
+                    // 历史备份直接流式写盘：几个 GB 的存档不能整份进内存
                     let name = format!("{}.zip", Utc::now().timestamp_millis());
-                    fs::write(backup.join(name), zip)?;
+                    archive::zip_manifest_to(&files, &manifest, &backup.join(name))?;
                 }
             }
 
@@ -821,26 +891,45 @@ impl Store {
         if action == "putbackup" {
             let save_uuid = Uuid::parse_str(&text(headers, "save")?)
                 .map_err(|_| Error::new("err.cloudPath"))?;
-            let files = instance
-                .join("saves")
-                .join(save_uuid.to_string())
-                .join("files");
-            if !files.is_dir() {
-                return Err(Error::new("err.cloudMissing"));
-            }
-            let manifest = archive::scan(&files)?;
-            if manifest.is_empty() {
-                return Err(Error::new("err.cloudMissing"));
-            }
             let dir = instance
                 .join("backup")
                 .join("saves")
                 .join(save_uuid.to_string());
             fs::create_dir_all(&dir)?;
-            let zip = archive::zip_manifest(&files, &manifest)?;
+            // 带包体：客户端把本地存档打包传上来，原样存成一份历史备份。
+            // 不带包体：把云端当前版本另存一份，老客户端与界面里的「上传当前存档为备份」走这条
             let name = format!("{}.zip", Utc::now().timestamp_millis());
-            fs::write(dir.join(&name), &zip)?;
-            return Ok(Reply::Json(json!({"res":100,"name":name,"size":zip.len()})));
+            let target = dir.join(&name);
+            if body.is_empty() {
+                let files = instance
+                    .join("saves")
+                    .join(save_uuid.to_string())
+                    .join("files");
+                if !files.is_dir() {
+                    return Err(Error::new("err.cloudMissing"));
+                }
+                let manifest = archive::scan(&files)?;
+                if manifest.is_empty() {
+                    return Err(Error::new("err.cloudMissing"));
+                }
+                // 几个 GB 的存档直接流式写盘，不进内存
+                let temp = dir.join(format!("{name}.part"));
+                archive::zip_manifest_to(&files, &manifest, &temp)?;
+                fs::rename(&temp, &target)?;
+            } else {
+                // 客户端传上来的包可能有几个 GB：先存成一份，只读目录结构校验
+                let temp = dir.join(format!("{name}.part"));
+                let upload = body.path(&temp)?;
+                archive::validate_zip_file(&upload)?;
+                if upload != target {
+                    fs::copy(&upload, &target)?;
+                }
+                if temp.exists() {
+                    let _ = fs::remove_file(&temp);
+                }
+            }
+            let size = target.metadata()?.len();
+            return Ok(Reply::Json(json!({"res":100,"name":name,"size":size})));
         }
         if action == "listbackups" {
             let save_uuid = Uuid::parse_str(&text(headers, "save")?)
@@ -876,7 +965,7 @@ impl Store {
                 return Err(Error::new("err.cloudMissing"));
             }
             if action == "pullbackup" {
-                return Ok(Reply::Bytes(fs::read(file)?));
+                return Ok(Reply::File(file));
             }
             fs::remove_file(file)?;
             self.invalidate_usage(&account);
@@ -956,7 +1045,8 @@ impl Store {
                 }
                 fs::copy(&source, &target)?;
             }
-            archive::apply(&tree, body, &stage.0.join("apply-backup"))?;
+            let upload = body.path(&stage.0.join("body.zip"))?;
+            archive::apply_file(&tree, &upload, &stage.0.join("apply-backup"))?;
             let files = archive::scan(&tree)?;
             let size = manifest_size(&tree, &files);
             let config_meta = ConfigMeta {
@@ -1000,7 +1090,7 @@ impl Store {
             let local: Manifest = if body.is_empty() {
                 Manifest::new()
             } else {
-                serde_json::from_slice(body)?
+                serde_json::from_slice(&body.read()?)?
             };
             return match archive::delta_where(&config_meta.files, &local, |key| {
                 Ok(config_file(&instance, key))
@@ -1051,7 +1141,8 @@ impl Store {
                 }
                 let stage = self.staging()?;
                 let backup = stage.0.join("backup");
-                archive::apply(&backup.join("files"), body, &stage.0.join("apply-backup"))?;
+                let upload = body.path(&stage.0.join("body.zip"))?;
+            archive::apply_file(&backup.join("files"), &upload, &stage.0.join("apply-backup"))?;
                 let manifest = archive::scan(&backup.join("files"))?;
                 if manifest.is_empty() {
                     return Err(Error::new("err.cloudArchive"));
@@ -1087,7 +1178,7 @@ impl Store {
                 let local: Manifest = if body.is_empty() {
                     Manifest::new()
                 } else {
-                    serde_json::from_slice(body)?
+                    serde_json::from_slice(&body.read()?)?
                 };
                 match archive::delta(&dir.join("files"), &info.files, &local)? {
                     Some(bytes) => Ok(Reply::Zip(bytes)),
@@ -1110,7 +1201,8 @@ impl Store {
                 let stage = self.staging()?;
                 let new_world = stage.0.join("world");
                 archive::copy_tree(&files, &new_world.join("files"))?;
-                archive::apply(&new_world.join("files"), body, &stage.0.join("backup"))?;
+                let upload = body.path(&stage.0.join("body.zip"))?;
+            archive::apply_file(&new_world.join("files"), &upload, &stage.0.join("backup"))?;
                 let info = World {
                     name,
                     time: Utc::now().to_rfc3339(),
@@ -1133,7 +1225,7 @@ impl Store {
                 if !target.is_dir() {
                     return Err(Error::new("err.cloudMissing"));
                 }
-                let local: Manifest = serde_json::from_slice(body)?;
+                let local: Manifest = serde_json::from_slice(&body.read()?)?;
                 let current = archive::scan(&files)?;
                 match archive::delta(&files, &current, &local)? {
                     Some(bytes) => Ok(Reply::Zip(bytes)),
