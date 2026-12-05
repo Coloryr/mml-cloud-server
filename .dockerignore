@@ -1,0 +1,9 @@
+target
+data
+.git
+.github
+*.md
+!README.md
+cloud-server.json
+docker-compose.yml
+docs

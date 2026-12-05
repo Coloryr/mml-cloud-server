@@ -1,0 +1,26 @@
+[Unit]
+Description=MML 存档云同步服务端
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mml-cloud
+Group=mml-cloud
+ExecStart=/opt/mml-cloud-server/mml-cloud-server serve --config /var/lib/mml-cloud/cloud-server.json
+WorkingDirectory=/var/lib/mml-cloud
+Restart=on-failure
+RestartSec=3
+# 收到 SIGTERM 时优雅退出，正在传的包写完再停
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# 数据目录可写，其余保持只读
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/mml-cloud
+
+[Install]
+WantedBy=multi-user.target

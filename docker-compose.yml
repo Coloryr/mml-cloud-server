@@ -1,0 +1,25 @@
+# docker compose up -d
+#
+# 配置与账户数据都在 ./data 里（首次启动自动生成 cloud-server.json）。
+# 想改配额、监听地址或对外地址：改 ./data/cloud-server.json 后 docker compose restart，
+# 再用 `docker compose exec mml-cloud-server mml-cloud-server link --config /data/cloud-server.json`
+# 重新打印连接链接。
+
+services:
+  mml-cloud-server:
+    image: ghcr.io/coloryr/mml-cloud-server:latest
+    build: .
+    container_name: mml-cloud-server
+    restart: unless-stopped
+    ports:
+      - "48080:48080"
+    volumes:
+      - ./data:/data
+    environment:
+      # 首次生成配置时用；改完要重启并重新打印链接
+      MML_QUOTA: 2G
+      # 对外地址：挂在反向代理后面时填公开的 https 地址
+      # MML_PUBLIC_URL: https://cloud.example.com
+    # 需要在容器控制台敲 account / link 这类命令时打开（docker attach 进去）
+    stdin_open: true
+    tty: true

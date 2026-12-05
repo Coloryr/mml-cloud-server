@@ -1,0 +1,32 @@
+# M²L 存档云同步服务端
+#
+# 单包项目：服务端本体与随附的 cloud / log / names / testutil 模块同在一个 crate 里。
+# 依赖直接写具体版本，不依赖任何外部 workspace 清单。
+
+[package]
+name = "mml-cloud-server"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "M²L 存档云同步服务端"
+readme = "README.md"
+
+[dependencies]
+axum = "~0.8.9"
+base64 = "~0.23.1"
+chrono = { version = "~0.4.45", features = ["serde"] }
+crossbeam-queue = "~0.3.14"
+flate2 = { version = "~1.1.11", default-features = false, features = ["rust_backend"] }
+rand_core = { version = "~0.6.4", features = ["getrandom"] }
+reqwest = { version = "~0.13.5", features = ["json", "stream", "form", "multipart"] }
+semrs = "~0.5.2"
+serde = { version = "~1.0.229", features = ["derive"] }
+serde_json = "~1.0.154"
+sha1 = "~0.11.0"
+tokio = { version = "~1.54.1", features = ["rt-multi-thread", "net", "signal", "rt", "macros", "io-util", "fs"] }
+url = "~2.5.8"
+uuid = { version = "~1.29.0", features = ["v4", "v5", "serde"] }
+zip = { version = "~9.9.0", default-features = false, features = ["deflate-flate2", "chrono"] }
+
+[build-dependencies]
+chrono = { version = "~0.4.45", features = ["serde"] }

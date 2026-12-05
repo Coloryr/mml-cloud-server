@@ -1,0 +1,8 @@
+# 构建产物与运行时数据（配置、账户数据都在 target/runtime 下）
+target/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
