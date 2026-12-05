@@ -132,6 +132,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct World {
+    /// 存档 UUID；老布局没有这个字段，缺省为空串。
+    #[serde(default, rename = "UUID")]
+    pub uuid: String,
     /// saves 下的目录名。
     pub name: String,
     /// 服务器 UTC 更新时间。
@@ -139,9 +142,12 @@ pub struct World {
     /// 可选的 Base64 PNG，缺省为空。
     #[serde(default)]
     pub icon: String,
-    /// 完整文件清单。
+    /// 完整文件清单；列表请求里留空，见 file_count。
     #[serde(default)]
     pub files: Manifest,
+    /// 文件数量：列表只带这个数，不下发整份清单。
+    #[serde(default)]
+    pub file_count: u32,
     /// 云端展开后的总字节数。
     #[serde(default)]
     pub size: u64,

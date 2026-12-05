@@ -300,10 +300,12 @@ impl Client {
             worlds = list?
                 .into_iter()
                 .map(|save| World {
+                    uuid: save.uuid,
                     name: save.name,
                     time: save.time,
                     icon: String::new(),
                     files: Manifest::new(),
+                    file_count: 0,
                     size: save.size,
                     backups: 0,
                 })
