@@ -24,9 +24,34 @@ impl Store {
         store.recover()?;
         store.migrate_configs();
         store.migrate_layout();
+        store.drop_empty_worlds();
         // 启动时把各账号的用量算好：万级文件要一两秒，别让第一次状态查询等这么久
         store.warm_usage();
         Ok(store)
+    }
+
+    /// 清掉老布局留下的空 `worlds` 目录
+    ///
+    /// 存档早就按 UUID 收在 `saves/` 下，`worlds/` 只在读旧的 ColorMC 数据时才用；
+    /// 里面没有东西就是一个空壳，留着只会让人以为有两套存档目录。
+    fn drop_empty_worlds(&self) {
+        let Ok(accounts) = fs::read_dir(self.root.join("accounts")) else {
+            return;
+        };
+        for account in accounts.flatten() {
+            let Ok(instances) = fs::read_dir(account.path()) else {
+                continue;
+            };
+            for instance in instances.flatten() {
+                let worlds = instance.path().join("worlds");
+                let empty = fs::read_dir(&worlds)
+                    .map(|mut entries| entries.next().is_none())
+                    .unwrap_or(false);
+                if empty {
+                    let _ = fs::remove_dir(&worlds);
+                }
+            }
+        }
     }
 
     /// 把旧布局迁成实例根镜像

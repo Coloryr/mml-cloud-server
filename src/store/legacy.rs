@@ -9,8 +9,8 @@ pub(super) fn handle(store: &mut Store, call: &Call<'_>) -> Result<Reply> {
     let account = call.account;
     let quota = call.quota;
     let instance = call.instance;
+    // 老布局的 worlds 只在读旧数据时需要，没人写就不建目录；写的时候各自补
     let worlds = instance.join("worlds");
-    fs::create_dir_all(&worlds)?;
     if action == "getworldlist" {
         // 列表只查缓存：扫目录与算哈希都在第一次读或写入时做过了
         let mut list = Vec::new();
@@ -127,6 +127,8 @@ pub(super) fn handle(store: &mut Store, call: &Call<'_>) -> Result<Reply> {
             Ok(ok())
         }
         "putworld" => {
+            // 只有真要写老布局时才建目录
+            fs::create_dir_all(&worlds)?;
             let current = archive::scan(&files)?;
             if let Some(expected) = headers.get("if-match").and_then(|v| v.to_str().ok())
                 && expected != revision(&current)
